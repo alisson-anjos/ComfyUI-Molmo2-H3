@@ -43,9 +43,32 @@ def prepare_processor_compatibility():
 
 
 def prepare_generation_compatibility(model):
-    from transformers.masking_utils import create_causal_mask
+    import dataclasses
     import sys
+    from collections import OrderedDict
+    from transformers.masking_utils import create_causal_mask
+    from transformers.utils import ModelOutput
     module = sys.modules.get(model.__class__.__module__)
+    if module is not None:
+        for attr in dir(module):
+            cls = getattr(module, attr, None)
+            if not (isinstance(cls, type) and issubclass(cls, ModelOutput) and dataclasses.is_dataclass(cls)):
+                continue
+            fields = {f.name for f in dataclasses.fields(cls)}
+            if 'past_key_values' in fields and 'cache' not in fields and not getattr(cls.__init__, '_molmo2_cache_compat', False):
+                raw_init = getattr(cls.__init__, '__wrapped__', cls.__init__)
+                def _make_init(fn):
+                    def compatible_output_init(self, *args, **kwargs):
+                        kv = kwargs.pop('cache', kwargs.get('past_key_values'))
+                        if kv is not None:
+                            kwargs['past_key_values'] = kv
+                        fn(self, *args, **kwargs)
+                        if kv is not None:
+                            object.__setattr__(self, 'past_key_values', kv)
+                            OrderedDict.__setitem__(self, 'past_key_values', kv)
+                    compatible_output_init._molmo2_cache_compat = True
+                    return compatible_output_init
+                type.__setattr__(cls, '__init__', _make_init(raw_init))
     try:
         params = inspect.signature(create_causal_mask).parameters
     except (TypeError, ValueError):
